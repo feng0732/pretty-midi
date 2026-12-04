@@ -210,6 +210,189 @@ def test_get_downbeats():
                        np.arange(0, pm.get_end_time(), 3*60./120.))
 
 
+def _make_pm(end_time=10.4):
+    ''' Build a PrettyMIDI object with a single note so get_end_time() is
+    non-zero and beat/downbeat tracking has something to work with. '''
+    pm = pretty_midi.PrettyMIDI()
+    instrument = pretty_midi.Instrument(0)
+    instrument.notes.append(
+        pretty_midi.Note(100, 100, 0.3, end_time))
+    pm.instruments.append(instrument)
+    return pm
+
+
+def test_get_beat_annotations_simple():
+    # 120 bpm, default 4/4, no explicit time signature
+    pm = _make_pm()
+    annotations = pm.get_beat_annotations()
+    beats = pm.get_beats()
+    # One annotation per beat, same times as get_beats
+    assert len(annotations) == beats.size
+    assert np.allclose([a.time for a in annotations], beats)
+    # 4/4: measure/beat labels cycle 1..4, measure increments every 4 beats
+    for n, annotation in enumerate(annotations):
+        assert annotation.measure == n // 4 + 1
+        assert annotation.beat == n % 4 + 1
+        assert (annotation.numerator, annotation.denominator) == (4, 4)
+        assert annotation.is_downbeat == (annotation.beat == 1)
+    # Downbeat annotations agree with get_downbeats
+    downbeat_times = pm.get_downbeats()
+    assert np.allclose(
+        [a.time for a in annotations if a.is_downbeat], downbeat_times)
+
+
+def test_get_beat_annotations_compound_meter():
+    pm = _make_pm()
+    # 6/8: get_beats tracks every third eighth note, i.e. 2 beats/measure
+    pm.time_signature_changes.append(pretty_midi.TimeSignature(6, 8, 0))
+    annotations = pm.get_beat_annotations()
+    for n, annotation in enumerate(annotations):
+        assert annotation.measure == n // 2 + 1
+        assert annotation.beat == n % 2 + 1
+        assert (annotation.numerator, annotation.denominator) == (6, 8)
+    # Downbeats land every 3 quarter notes at 120 qpm
+    assert np.allclose(
+        [a.time for a in annotations if a.is_downbeat],
+        np.arange(0, pm.get_end_time(), 3*60./120.))
+    # 12/8 has 4 compound beats per measure
+    pm.time_signature_changes = [pretty_midi.TimeSignature(12, 8, 0)]
+    annotations = pm.get_beat_annotations()
+    assert [a.beat for a in annotations[:8]] == [1, 2, 3, 4, 1, 2, 3, 4]
+    assert [a.measure for a in annotations[:8]] == [1, 1, 1, 1,
+                                                     2, 2, 2, 2]
+
+
+def test_get_beat_annotations_tempo_change():
+    pm = _make_pm()
+    change_bpm = 93.
+    change_time = 4.4
+    pm._tick_scales.append(
+        (pm.time_to_tick(change_time), 60./(change_bpm*pm.resolution)))
+    pm._update_tick_to_time(pm.time_to_tick(pm.get_end_time()))
+    annotations = pm.get_beat_annotations()
+    # Annotation times must exactly follow get_beats through the tempo change
+    assert np.allclose([a.time for a in annotations], pm.get_beats())
+    # Labels are still a clean cycling 4/4 grid regardless of tempo
+    for n, annotation in enumerate(annotations):
+        assert annotation.measure == n // 4 + 1
+        assert annotation.beat == n % 4 + 1
+
+
+def test_get_beat_annotations_time_signature_change():
+    pm = _make_pm()
+    # 4/4 for the first two measures, then 3/4 at t = 4s
+    pm.time_signature_changes = [
+        pretty_midi.TimeSignature(4, 4, 0),
+        pretty_midi.TimeSignature(3, 4, 4.0)]
+    annotations = pm.get_beat_annotations()
+    labels = [(round(a.time, 3), a.measure, a.beat, a.numerator,
+               a.denominator) for a in annotations]
+    # First four beats: measure 1 and 2 in 4/4
+    assert labels[0] == (0.0, 1, 1, 4, 4)
+    assert labels[3] == (1.5, 1, 4, 4, 4)
+    assert labels[4] == (2.0, 2, 1, 4, 4)
+    # Time signature change at 4s starts measure 3 in 3/4
+    ts_beat = next(a for a in annotations if np.isclose(a.time, 4.0))
+    assert (ts_beat.measure, ts_beat.beat) == (3, 1)
+    assert (ts_beat.numerator, ts_beat.denominator) == (3, 4)
+    # From there, 3 beats per measure and measure numbers keep increasing
+    after = [(a.measure, a.beat) for a in annotations if a.time >= 4.0]
+    assert after == [(3, 1), (3, 2), (3, 3),
+                     (4, 1), (4, 2), (4, 3),
+                     (5, 1), (5, 2), (5, 3),
+                     (6, 1), (6, 2), (6, 3),
+                     (7, 1)]
+    # Every downbeat annotation matches get_downbeats
+    assert np.allclose(
+        [a.time for a in annotations if a.is_downbeat],
+        pm.get_downbeats())
+
+
+def test_get_beat_annotations_compound_transition():
+    pm = _make_pm()
+    # 6/8 (2 beats per measure) switching to 4/4 at t = 3s, which is the
+    # second 6/8 downbeat (each 6/8 measure is 3 quarter notes long)
+    pm.time_signature_changes = [
+        pretty_midi.TimeSignature(6, 8, 0),
+        pretty_midi.TimeSignature(4, 4, 3.0)]
+    annotations = pm.get_beat_annotations()
+    labels = [(a.measure, a.beat, a.numerator) for a in annotations]
+    # Two 6/8 measures (each 1.5s long): measure 3 starts at 3s in 4/4
+    assert labels[:2] == [(1, 1, 6), (1, 2, 6)]
+    assert labels[2:4] == [(2, 1, 6), (2, 2, 6)]
+    assert labels[4] == (3, 1, 4)
+    assert labels[5:8] == [(3, 2, 4), (3, 3, 4), (3, 4, 4)]
+    assert labels[8] == (4, 1, 4)
+    # No measure numbers are skipped or repeated at the transition
+    measures = sorted(set(a.measure for a in annotations))
+    assert measures == list(range(1, len(measures) + 1))
+
+
+def test_get_beat_annotations_custom_origin():
+    pm = _make_pm()
+    # The segment starts at t = 2s, which is measure 5, beat 3 of the
+    # original score (120 bpm, 4/4: t=2 is beat 3)
+    annotations = pm.get_beat_annotations(
+        start_time=2.0, first_measure_number=5, first_beat_number=3)
+    assert np.isclose(annotations[0].time, 2.0)
+    labels = [(a.measure, a.beat) for a in annotations[:6]]
+    assert labels == [(5, 3), (5, 4),
+                      (6, 1), (6, 2), (6, 3), (6, 4)]
+    # Origin on a downbeat
+    annotations = pm.get_beat_annotations(
+        start_time=2.0, first_measure_number=7)
+    assert [(a.measure, a.beat) for a in annotations[:5]] == \
+        [(7, 1), (7, 2), (7, 3), (7, 4), (8, 1)]
+
+
+def test_get_beat_annotations_origin_before_first_beat():
+    pm = _make_pm()
+    # A non-grid start time: get_beats(.2) places the first beat at .2, and
+    # the requested identity is assigned to that first beat
+    annotations = pm.get_beat_annotations(
+        start_time=.2, first_measure_number=3, first_beat_number=2)
+    assert np.isclose(annotations[0].time, .2)
+    assert (annotations[0].measure, annotations[0].beat) == (3, 2)
+    assert (annotations[1].measure, annotations[1].beat) == (3, 3)
+    assert np.allclose([a.time for a in annotations], pm.get_beats(.2))
+
+
+def test_get_beat_annotations_validation():
+    pm = _make_pm()
+    np.testing.assert_raises(
+        ValueError, pm.get_beat_annotations, 0., 1.5)
+    np.testing.assert_raises(
+        ValueError, pm.get_beat_annotations, 0., 1, 0)
+    np.testing.assert_raises(
+        ValueError, pm.get_beat_annotations, 0., 1, 5)
+    # Beat number must fit the time signature at the origin (6/8 -> 2 beats)
+    pm.time_signature_changes.append(pretty_midi.TimeSignature(6, 8, 0))
+    np.testing.assert_raises(
+        ValueError, pm.get_beat_annotations, 0., 1, 3)
+
+
+def test_get_beat_annotations_empty():
+    pm = pretty_midi.PrettyMIDI()
+    # No events: get_end_time() is 0, so there are no beats to annotate
+    assert pm.get_beat_annotations() == []
+
+
+def test_beat_container():
+    beat = pretty_midi.Beat(1.5, 2, 3, 4, 4)
+    assert beat.time == 1.5
+    assert beat.measure == 2
+    assert beat.beat == 3
+    assert not beat.is_downbeat
+    assert pretty_midi.Beat(1.5, 2, 1, 4, 4).is_downbeat
+    assert beat == pretty_midi.Beat(1.5, 2, 3, 4, 4)
+    assert beat != pretty_midi.Beat(1.5, 2, 1, 4, 4)
+    assert 'measure 2' in str(beat)
+    np.testing.assert_raises(
+        ValueError, pretty_midi.Beat, 1.5, 1, 0, 4, 4)
+    np.testing.assert_raises(
+        ValueError, pretty_midi.Beat, 1.5, 1.5, 1, 4, 4)
+
+
 def test_adjust_times():
     # Simple tests for adjusting note times
     def simple():

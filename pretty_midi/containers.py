@@ -3,6 +3,8 @@
 """
 from __future__ import print_function
 
+import numpy as np
+
 from .utilities import key_number_to_key_name
 
 
@@ -86,6 +88,101 @@ class ControlChange(object):
     def __repr__(self):
         return ('ControlChange(number={:d}, value={:d}, '
                 'time={:f})'.format(self.number, self.value, self.time))
+
+
+class Beat(object):
+    """A beat event annotated with its location in the score.
+
+    In addition to the beat's time in seconds, it carries the measure number
+    and the beat number within the measure, as well as the time signature in
+    effect at the beat.  Compound meters use the same beat semantics as
+    :func:`pretty_midi.PrettyMIDI.get_beats` (for example, in 6/8 time a
+    measure contains two beats).
+
+    Attributes
+    ----------
+    time : float
+        Time of the beat in seconds.
+    measure : int
+        Measure number.  1-indexed by default, but may take any integer
+        identity when an annotation origin is supplied.
+    beat : int
+        Beat number within the measure, 1-indexed.
+    numerator : int
+        Numerator of the time signature in effect at this beat.
+    denominator : int
+        Denominator of the time signature in effect at this beat.
+
+    Examples
+    --------
+    Instantiate a Beat object for the first beat of the first measure in 4/4
+    time at 0 seconds:
+
+    >>> beat = Beat(0., 1, 1, 4, 4)
+    >>> print(beat)
+    Beat 1 of measure 1 (4/4) at 0.00 seconds
+
+    """
+
+    def __init__(self, time, measure, beat, numerator, denominator):
+        if not (isinstance(time, (int, float)) and time >= 0):
+            raise ValueError(
+                '{} is not a valid `time` type or value'.format(time))
+        if not isinstance(measure, int):
+            raise ValueError(
+                '{} is not a valid `measure` type or value'.format(measure))
+        if not (isinstance(beat, int) and beat > 0):
+            raise ValueError(
+                '{} is not a valid `beat` type or value'.format(beat))
+        if not (isinstance(numerator, int) and numerator > 0):
+            raise ValueError(
+                '{} is not a valid `numerator` type or value'.format(
+                    numerator))
+        if not (isinstance(denominator, int) and denominator > 0):
+            raise ValueError(
+                '{} is not a valid `denominator` type or value'.format(
+                    denominator))
+
+        self.time = float(time)
+        self.measure = measure
+        self.beat = beat
+        self.numerator = numerator
+        self.denominator = denominator
+
+    @property
+    def is_downbeat(self):
+        """True if this beat is the first beat of a measure."""
+        return self.beat == 1
+
+    def __repr__(self):
+        return ('Beat(time={:f}, measure={}, beat={}, numerator={}, '
+                'denominator={})').format(
+                    self.time, self.measure, self.beat,
+                    self.numerator, self.denominator)
+
+    def __str__(self):
+        return 'Beat {} of measure {} ({}/{}) at {:.2f} seconds'.format(
+            self.beat, self.measure, self.numerator, self.denominator,
+            self.time)
+
+    def __eq__(self, other):
+        if not isinstance(other, Beat):
+            return NotImplemented
+        return (np.isclose(self.time, other.time) and
+                self.measure == other.measure and
+                self.beat == other.beat and
+                self.numerator == other.numerator and
+                self.denominator == other.denominator)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __hash__(self):
+        return hash((round(self.time, 9), self.measure, self.beat,
+                     self.numerator, self.denominator))
 
 
 class TimeSignature(object):

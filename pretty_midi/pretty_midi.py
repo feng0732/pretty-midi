@@ -18,7 +18,7 @@ from heapq import merge
 
 from .instrument import Instrument
 from .containers import (KeySignature, TimeSignature, Lyric, Note,
-                         PitchBend, ControlChange, Text)
+                         PitchBend, ControlChange, Text, Beat)
 from .utilities import (key_name_to_key_number, qpm_to_bpm, note_number_to_hz)
 from .fluidsynth import get_fluidsynth_instance
 
@@ -789,6 +789,124 @@ class PrettyMIDI(object):
         downbeats = np.concatenate(downbeats)
         # Return all downbeats after start_time
         return downbeats[downbeats >= start_time]
+
+    def get_beat_annotations(self, start_time=0., first_measure_number=1,
+                             first_beat_number=1):
+        """Return the beat locations annotated with their measure and beat
+        numbers in the score.
+
+        The annotations are placed at the same beat locations as
+        :func:`pretty_midi.PrettyMIDI.get_beats`, so they follow the MIDI
+        tempo changes and use the same beat semantics for compound meters
+        (in 6/8 time, for example, a measure contains two beats).  A time
+        signature change always starts a new measure, and measure numbers
+        continue increasing across time signature changes, so every beat has
+        an unambiguous score location.
+
+        Parameters
+        ----------
+        start_time : float
+            Location, in seconds, of the annotation origin.  The beat at this
+            location (the nearest beat at or before ``start_time``) is
+            assigned the identity given by ``first_measure_number`` and
+            ``first_beat_number``.  Defaults to 0.
+        first_measure_number : int
+            Measure number assigned to the beat at ``start_time``.  When
+            annotating a cropped segment of a larger piece, supply the
+            measure number the segment starts at in the original score so
+            the numbering stays consistent when the segment is spliced back
+            in.  Defaults to 1.
+        first_beat_number : int
+            Beat number, within the measure, assigned to the beat at
+            ``start_time``.  Use a value greater than 1 when the segment
+            starts in the middle of a measure.  Defaults to 1.
+
+        Returns
+        -------
+        beat_annotations : list
+            List of :class:`pretty_midi.Beat` objects, one per beat at or
+            after ``start_time``, each holding its time in seconds, measure
+            number, beat number within the measure and the time signature in
+            effect at the beat.
+
+        """
+        # Validate the origin identity
+        if not isinstance(first_measure_number, int):
+            raise ValueError(
+                'first_measure_number must be an int, but {} was supplied.'
+                .format(first_measure_number))
+        if not (isinstance(first_beat_number, int) and
+                first_beat_number > 0):
+            raise ValueError(
+                'first_beat_number must be a positive int, but {} was '
+                'supplied.'.format(first_beat_number))
+
+        # Reuse the existing beat tracking, so tempo changes and compound
+        # meter beat semantics are identical to get_beats/get_downbeats
+        beats = self.get_beats(start_time)
+        if beats.size == 0:
+            return []
+
+        # Build the time signature spans, exactly as get_downbeats does:
+        # if there is no time signature at or before the origin, assume 4/4
+        time_signatures = copy.deepcopy(self.time_signature_changes)
+        time_signatures.sort(key=lambda ts: ts.time)
+        if not time_signatures or time_signatures[0].time > start_time:
+            time_signatures.insert(0, TimeSignature(4, 4, start_time))
+
+        def beats_per_measure(numerator):
+            ''' Number of tracked beats in a measure.  For compound meters
+            (numerator a multiple of 3 other than 3) every third denominator
+            note is a beat, matching get_beats/get_downbeats. '''
+            if numerator % 3 == 0 and numerator != 3:
+                return numerator // 3
+            return numerator
+
+        # Index of the time signature in effect at the current beat
+        ts_idx = 0
+        current_ts = time_signatures[ts_idx]
+        # Sanity check the origin beat number against the origin time
+        # signature
+        if first_beat_number > beats_per_measure(current_ts.numerator):
+            raise ValueError(
+                'first_beat_number {} is larger than the {} beats per '
+                'measure of the {}/{} time signature at the origin.'
+                .format(first_beat_number,
+                        beats_per_measure(current_ts.numerator),
+                        current_ts.numerator, current_ts.denominator))
+
+        beat_annotations = []
+        measure = first_measure_number
+        beat_number = first_beat_number
+
+        for beat_time in beats:
+            # Move to the time signature whose span contains this beat.
+            # A time signature change landing on a beat starts a new measure.
+            # If the beat was already assigned to a new measure by the
+            # end-of-measure rollover below, the signature change reuses
+            # that measure instead of skipping to the next one.
+            while (ts_idx < len(time_signatures) - 1 and
+                   (beat_time > time_signatures[ts_idx + 1].time or
+                    np.isclose(beat_time,
+                               time_signatures[ts_idx + 1].time))):
+                ts_idx += 1
+                current_ts = time_signatures[ts_idx]
+                if beat_number != 1:
+                    measure += 1
+                beat_number = 1
+
+            beat_annotations.append(Beat(
+                beat_time, measure, beat_number,
+                current_ts.numerator, current_ts.denominator))
+
+            # Advance within the measure, rolling over to the next measure
+            if beat_number == beats_per_measure(current_ts.numerator):
+                measure += 1
+                beat_number = 1
+            else:
+                beat_number += 1
+
+        return beat_annotations
 
     def get_onsets(self):
         """Return a sorted list of the times of all onsets of all notes from

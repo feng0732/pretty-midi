@@ -102,6 +102,13 @@ Further examples can be found in the source tree's `examples directory
    :members:
    :undoc-members:
 
+``pretty_midi.Beat``
+====================
+
+.. autoclass:: Beat
+   :members:
+   :undoc-members:
+
 ``pretty_midi.KeySignature``
 ============================
 
