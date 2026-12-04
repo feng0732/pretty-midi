@@ -19,6 +19,7 @@ from heapq import merge
 from .instrument import Instrument
 from .containers import (KeySignature, TimeSignature, Lyric, Note,
                          PitchBend, ControlChange, Text)
+from .sources import NoteSource, NoteAssociation
 from .utilities import (key_name_to_key_number, qpm_to_bpm, note_number_to_hz)
 from .fluidsynth import get_fluidsynth_instance
 
@@ -125,6 +126,17 @@ class PrettyMIDI(object):
                     "MIDI file.  Tempo, Key or Time Signature may be wrong.",
                     RuntimeWarning)
 
+            # Retain the imported SMF object and its source name BEFORE
+            # loading instruments so each NoteSource can record the file it
+            # came from and event coordinates can later be resolved back to
+            # the exact original mido events.  Event list order is unchanged
+            # by the delta->absolute tick conversion performed above.
+            self._source_midi_data = midi_data
+            if isinstance(midi_file, (six.string_types, pathlib.PurePath)):
+                self._source_file = str(midi_file)
+            else:
+                self._source_file = None
+
             # Populate the list of instruments
             self._load_instruments(midi_data)
             # MIDI Charset
@@ -146,6 +158,9 @@ class PrettyMIDI(object):
             self.lyrics = []
             # Empty text events list
             self.text_events = []
+            # No imported SMF to trace provenance to
+            self._source_midi_data = None
+            self._source_file = None
             # MIDI Charset
             self._charset = charset
 
@@ -341,13 +356,18 @@ class PrettyMIDI(object):
 
         for track_idx, track in enumerate(midi_data.tracks):
             # Keep track of last note on location:
-            # key = (instrument, note),
-            # value = (note-on tick, velocity)
+            # key = (channel, note),
+            # value = list of (note-on absolute tick, velocity,
+            #                  note-on event index within this track).
+            # The event index is captured so the provenance of each produced
+            # Note can point at the exact original SMF note-on event; it also
+            # distinguishes equal-pitch overlapping note-ons that share a
+            # pitch but are different events.
             last_note_on = collections.defaultdict(list)
             # Keep track of which instrument is playing in each channel
             # initialize to program 0 for all channels
             current_instrument = np.zeros(16, dtype=int)
-            for event in track:
+            for event_index, event in enumerate(track):
                 # Look for track name events
                 if event.type == 'track_name':
                     # Set the track name for the current track
@@ -360,8 +380,8 @@ class PrettyMIDI(object):
                 elif event.type == 'note_on' and event.velocity > 0:
                     # Store this as the last note-on location
                     note_on_index = (event.channel, event.note)
-                    last_note_on[note_on_index].append((
-                        event.time, event.velocity))
+                    last_note_on[note_on_index].append(
+                        (event.time, event.velocity, event_index))
                 # Note offs can also be note on events with 0 velocity
                 elif event.type == 'note_off' or (event.type == 'note_on' and
                                                   event.velocity == 0):
@@ -375,23 +395,47 @@ class PrettyMIDI(object):
                         # note-on at the same tick we keep the open note from
                         # this tick.
                         end_tick = event.time
+                        end_event_index = event_index
+                        end_event_type = event.type
                         open_notes = last_note_on[key]
 
                         notes_to_close = [
-                            (start_tick, velocity)
-                            for start_tick, velocity in open_notes
+                            (start_tick, velocity, start_event_index)
+                            for start_tick, velocity, start_event_index
+                            in open_notes
                             if start_tick != end_tick]
                         notes_to_keep = [
-                            (start_tick, velocity)
-                            for start_tick, velocity in open_notes
+                            (start_tick, velocity, start_event_index)
+                            for start_tick, velocity, start_event_index
+                            in open_notes
                             if start_tick == end_tick]
 
-                        for start_tick, velocity in notes_to_close:
+                        for (start_tick, velocity,
+                             start_event_index) in notes_to_close:
                             start_time = self.__tick_to_time[start_tick]
                             end_time = self.__tick_to_time[end_tick]
+                            # Record the exact original SMF source of this
+                            # note.  When one note-off closes several
+                            # note-ons, every produced note shares
+                            # end_event_index while keeping its own
+                            # start_event_index; this pairing cannot be
+                            # reconstructed from the output arrays later.
+                            source = NoteSource.smf(
+                                track=track_idx,
+                                channel=event.channel,
+                                start_event=start_event_index,
+                                end_event=end_event_index,
+                                start_event_type='note_on',
+                                end_event_type=end_event_type,
+                                start_tick=int(start_tick),
+                                end_tick=int(end_tick),
+                                start_time=start_time,
+                                end_time=end_time,
+                                source_file=getattr(self, '_source_file',
+                                                     None))
                             # Create the note event
                             note = Note(velocity, event.note, start_time,
-                                        end_time)
+                                        end_time, source=source)
                             # Get the program and drum type for the current
                             # instrument
                             program = current_instrument[event.channel]
@@ -849,12 +893,151 @@ class PrettyMIDI(object):
             piano_roll[:, :roll.shape[1]] += roll
         return piano_roll
 
-    def get_intervals_and_pitches(self):
-        notes = [n for i in self.instruments for n in i.notes]
-        notes = sorted(notes, key=lambda n: n.start)
+    def get_intervals_and_pitches(self, include_sources=False):
+        """Return onset-sorted note intervals and reference frequencies.
+
+        This is the melody evaluation reference: all notes from all
+        instruments are flattened, sorted stably by their onset time
+        (``Note.start``), and converted to ``[start, end]`` time intervals in
+        seconds and to MIDI-note frequencies in Hz via
+        :func:`pretty_midi.note_number_to_hz` (A4 = 440 Hz).
+
+        Parameters
+        ----------
+        include_sources : bool
+            If ``False`` (the default), return exactly the historical
+            ``(intervals, pitches)`` pair with the original ordering and
+            meaning.  If ``True``, additionally return a list of
+            :class:`pretty_midi.NoteAssociation` objects, one per row and in
+            the same row order as the arrays::
+
+                intervals, pitches, associations = \\
+                    midi.get_intervals_and_pitches(include_sources=True)
+
+            Each association records the note's *current* voice
+            (``instrument_index`` into ``self.instruments``) and note
+            position (``note_index`` into ``instrument.notes``), plus the
+            *original* SMF track and start/end event indices carried by
+            ``note.source``.  The call is read-only: it never reorders,
+            retimes or otherwise changes the music.
+
+        Returns
+        -------
+        intervals : np.ndarray, shape=(N, 2)
+            ``[start_time, end_time]`` of each reference note, in seconds,
+            sorted by onset (stable for equal onsets).
+        pitches : np.ndarray, shape=(N,)
+            Reference frequency of each note in Hz.
+        associations : list of NoteAssociation
+            Only returned when ``include_sources=True``.  ``associations[i]``
+            corresponds to row ``i`` of ``intervals``/``pitches``.
+        """
+        # Flatten notes together with their current voice/note coordinates.
+        # The sort key and stability match the historical implementation
+        # ``sorted([n for i in instruments for n in i.notes],
+        # key=lambda n: n.start)`` exactly.
+        entries = []
+        for instrument_index, instrument in enumerate(self.instruments):
+            for note_index, note in enumerate(instrument.notes):
+                entries.append((instrument_index, note_index, note))
+        entries.sort(key=lambda entry: entry[2].start)
+        notes = [entry[2] for entry in entries]
         intervals = np.array([[n.start, n.end] for n in notes])
         pitches = np.array([note_number_to_hz(n.pitch) for n in notes])
-        return intervals, pitches
+        if not include_sources:
+            return intervals, pitches
+        associations = [
+            NoteAssociation(row=row,
+                            instrument_index=instrument_index,
+                            note_index=note_index,
+                            instrument=self.instruments[instrument_index],
+                            note=note,
+                            source=getattr(note, 'source', None))
+            for row, (instrument_index, note_index, note) in enumerate(entries)
+        ]
+        return intervals, pitches, associations
+
+    def get_smf_track(self, track_index):
+        """Return the original mido track retained at import.
+
+        Parameters
+        ----------
+        track_index : int
+            Index into the SMF ``tracks`` list of the file this
+            :class:`PrettyMIDI` was loaded from.
+
+        Returns
+        -------
+        track : mido.MidiTrack or None
+            The original track (its event times were converted from delta to
+            absolute ticks during loading), or ``None`` if this object was
+            created empty or the index is out of range.
+        """
+        if self._source_midi_data is None:
+            return None
+        tracks = self._source_midi_data.tracks
+        if isinstance(track_index, (int, np.integer)) and \
+                0 <= int(track_index) < len(tracks):
+            return tracks[int(track_index)]
+        return None
+
+    def get_smf_event(self, track_index, event_index):
+        """Return the original mido event at ``(track_index, event_index)``.
+
+        Event indices are the enumeration positions used while loading, so
+        :class:`~pretty_midi.sources.NoteSource.start_event` /
+        :attr:`~pretty_midi.sources.NoteSource.end_event` resolve directly
+        here.  Returns ``None`` when no imported SMF is retained or the
+        coordinates are out of range.
+        """
+        track = self.get_smf_track(track_index)
+        if track is None:
+            return None
+        if isinstance(event_index, (int, np.integer)) and \
+                0 <= int(event_index) < len(track):
+            return track[int(event_index)]
+        return None
+
+    def trace_note_source(self, association_or_source):
+        """Resolve an association/source record back to the import events.
+
+        Parameters
+        ----------
+        association_or_source : NoteAssociation or NoteSource
+            An element of the association list returned by
+            :meth:`get_intervals_and_pitches` (``include_sources=True``), or
+            a :class:`~pretty_midi.sources.NoteSource` directly
+            (e.g. ``note.source``).
+
+        Returns
+        -------
+        trace : dict
+            Dictionary with the source coordinates, the resolved original
+            ``start_event`` / ``end_event`` mido messages (or ``None``),
+            and ``resolved`` indicating whether both events were found in
+            the retained SMF.  This is the entry point for auditing the
+            import-time performance record (which track and which
+            note-on/note-off events produced a reference row).
+        """
+        source = getattr(association_or_source, 'source',
+                        association_or_source)
+        start_event = self.get_smf_event(source.track, source.start_event)
+        end_event = self.get_smf_event(source.track, source.end_event)
+        return {
+            'origin': source.origin,
+            'source_file': self._source_file or source.source_file,
+            'track_index': source.track,
+            'channel': source.channel,
+            'start_event_index': source.start_event,
+            'end_event_index': source.end_event,
+            'start_event_type': source.start_event_type,
+            'end_event_type': source.end_event_type,
+            'start_tick': source.start_tick,
+            'end_tick': source.end_tick,
+            'start_event': start_event,
+            'end_event': end_event,
+            'resolved': start_event is not None and end_event is not None,
+        }
 
     def get_pitch_class_histogram(self, use_duration=False,
                                   use_velocity=False, normalize=True):

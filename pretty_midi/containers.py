@@ -4,6 +4,7 @@
 from __future__ import print_function
 
 from .utilities import key_number_to_key_name
+from .sources import NoteSource
 
 
 class Note(object):
@@ -19,17 +20,35 @@ class Note(object):
         Note on time, absolute, in seconds.
     end : float
         Note off time, absolute, in seconds.
+    source : NoteSource, optional
+        Traceable provenance of this note.  Notes produced by
+        :class:`pretty_midi.PrettyMIDI` while parsing an SMF file carry a
+        :class:`~pretty_midi.sources.NoteSource` with the original SMF track
+        and start/end event indices.  Notes constructed directly by user or
+        editor code default to an explicit ``new`` marker; pass
+        :meth:`NoteSource.unresolved
+        <pretty_midi.sources.NoteSource.unresolved>` when the origin cannot
+        be restored.  The source record is not used when writing MIDI and
+        does not affect the musical data.
 
+    Attributes
+    ----------
+    source : NoteSource
+        Provenance record described above.
     """
 
-    def __init__(self, velocity, pitch, start, end):
+    def __init__(self, velocity, pitch, start, end, source=None):
         if end < start:
             raise ValueError("Note end time must be greater than start time")
-        
+
         self.velocity = velocity
         self.pitch = pitch
         self.start = start
         self.end = end
+        # Default to an explicit "created outside SMF import" marker so that
+        # every reference row always carries an identifiable origin.
+        self.source = (source if source is not None
+                       else NoteSource.new())
 
     def get_duration(self):
         """Get the duration of the note in seconds."""

@@ -81,6 +81,20 @@ Further examples can be found in the source tree's `examples directory
    :members:
    :undoc-members:
 
+``pretty_midi.NoteSource``
+==========================
+
+.. autoclass:: NoteSource
+   :members:
+   :undoc-members:
+
+``pretty_midi.NoteAssociation``
+===============================
+
+.. autoclass:: NoteAssociation
+   :members:
+   :undoc-members:
+
 ``pretty_midi.PitchBend``
 =========================
 
@@ -145,6 +159,7 @@ Utility functions
 from .pretty_midi import *
 from .instrument import *
 from .containers import *
+from .sources import *
 from .utilities import *
 from .constants import *
 
