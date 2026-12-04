@@ -485,10 +485,20 @@ class PrettyMIDI(object):
         else:
             return max(times)
 
-    def estimate_tempi(self):
+    def estimate_tempi(self, return_support=False):
         """Return an empirical estimate of tempos and each tempo's probability.
         Based on "Automatic Extraction of Tempo and Beat from Expressive
         Performance", Dixon 2001.
+
+        Parameters
+        ----------
+        return_support : bool
+            If ``True``, additionally return, for each tempo candidate, the
+            supporting information describing which inner-onset intervals
+            were merged into the candidate's cluster.  This allows each
+            candidate's tempo and relative weight to be recomputed and
+            traced back to the input onsets.  Default is ``False``, which
+            preserves the original return values.
 
         Returns
         -------
@@ -496,16 +506,39 @@ class PrettyMIDI(object):
             Array of estimated tempos, in beats per minute.
         probabilities : np.ndarray
             Array of the probabilities of each tempo estimate.
+        support : list of dict
+            Only returned when ``return_support`` is ``True``.  One entry per
+            tempo candidate, in the same order as ``tempos``, with keys:
+
+            - ``'intervals'`` : np.ndarray of the (tempo-normalized)
+              inner-onset intervals, in seconds, which were merged into this
+              candidate's cluster.  ``60./intervals.mean()`` reproduces the
+              candidate's tempo.
+            - ``'onset_indices'`` : np.ndarray of shape
+              ``(n_intervals, 2)`` holding, for each supporting interval, the
+              indices into ``self.get_onsets()`` of the onset pair which
+              produced it, so the evidence can be traced back to the input
+              performance.
+            - ``'count'`` : int, the number of supporting intervals.
+            - ``'weight'`` : float, the candidate's relative weight
+              (``count`` divided by the total number of supporting
+              intervals), identical to the corresponding entry of
+              ``probabilities``.
 
         """
         # Grab the list of onsets
         onsets = self.get_onsets()
         # Compute inner-onset intervals
         ioi = np.diff(onsets)
+        # Indices of the onset pairs which produced each interval, so that
+        # supporting evidence can be traced back to the input onsets
+        onset_pairs = np.column_stack((np.arange(ioi.size),
+                                       np.arange(1, ioi.size + 1)))
         # "Rhythmic information is provided by IOIs in the range of
         # approximately 50ms to 2s (Handel, 1989)"
-        ioi = ioi[ioi > .05]
-        ioi = ioi[ioi < 2]
+        valid = (ioi > .05) & (ioi < 2)
+        ioi = ioi[valid]
+        onset_pairs = onset_pairs[valid]
         # Normalize all iois into the range 30...300bpm
         for n in range(ioi.shape[0]):
             while ioi[n] < .2:
@@ -514,7 +547,10 @@ class PrettyMIDI(object):
         clusters = np.array([])
         # Number of iois in each cluster
         cluster_counts = np.array([])
-        for interval in ioi:
+        # Intervals and source onset pairs merged into each cluster
+        cluster_intervals = []
+        cluster_onset_pairs = []
+        for interval, pair in zip(ioi, onset_pairs):
             # If this ioi falls within a cluster (threshold is 25ms)
             if (np.abs(clusters - interval) < .025).any():
                 k = np.argmin(clusters - interval)
@@ -523,16 +559,32 @@ class PrettyMIDI(object):
                                interval)/(cluster_counts[k] + 1)
                 # Update number of elements in cluster
                 cluster_counts[k] += 1
+                # Record the supporting interval and its source onsets
+                cluster_intervals[k].append(interval)
+                cluster_onset_pairs[k].append(pair)
             # No cluster is close, make a new one
             else:
                 clusters = np.append(clusters, interval)
                 cluster_counts = np.append(cluster_counts, 1.)
+                cluster_intervals.append([interval])
+                cluster_onset_pairs.append([pair])
         # Sort the cluster list by count
         cluster_sort = np.argsort(cluster_counts)[::-1]
         clusters = clusters[cluster_sort]
         cluster_counts = cluster_counts[cluster_sort]
         # Normalize the cluster scores
         cluster_counts /= cluster_counts.sum()
+        if return_support:
+            support = []
+            for n, k in enumerate(cluster_sort):
+                intervals = np.array(cluster_intervals[k])
+                support.append({
+                    'intervals': intervals,
+                    'onset_indices': np.array(
+                        cluster_onset_pairs[k], dtype=int).reshape(-1, 2),
+                    'count': intervals.shape[0],
+                    'weight': cluster_counts[n]})
+            return 60./clusters, cluster_counts, support
         return 60./clusters, cluster_counts
 
     def estimate_tempo(self):

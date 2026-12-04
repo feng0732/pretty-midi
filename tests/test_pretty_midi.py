@@ -1,6 +1,7 @@
 import pretty_midi
 import numpy as np
 import mido
+import pytest
 from tempfile import NamedTemporaryFile
 
 
@@ -461,6 +462,66 @@ def test_estimate_tempi():
     assert np.allclose(tempi[1], 120.)
     assert weights[0] > weights[1]
     assert tempi[0] == pm.estimate_tempo()
+
+
+def test_estimate_tempi_support():
+    pm = pretty_midi.PrettyMIDI()
+    inst = pretty_midi.Instrument(0)
+    pm.instruments.append(inst)
+    # Add events corresponding to 120 bpm (0.5 seconds apart)
+    for start in np.linspace(.5, 4.5, 5):
+        inst.notes.append(pretty_midi.Note(pitch=40, velocity=100, start=start,
+                                           end=start + .1))
+    # Add events corresponding to 180 bpm (0.333... seconds apart)
+    for start in np.linspace(0., 4., 13):
+        inst.notes.append(pretty_midi.Note(pitch=40, velocity=100, start=start,
+                                           end=start + .1))
+    # Default behavior is unchanged: two return values, same ordering
+    tempi, weights = pm.estimate_tempi()
+    tempi_s, weights_s, support = pm.estimate_tempi(return_support=True)
+    assert np.allclose(tempi, tempi_s)
+    assert np.allclose(weights, weights_s)
+    assert len(support) == len(tempi) == 2
+    onsets = pm.get_onsets()
+    total_count = sum(entry['count'] for entry in support)
+    for tempo, weight, entry in zip(tempi_s, weights_s, support):
+        # The supporting intervals recompute the candidate's tempo
+        assert np.allclose(tempo, 60./entry['intervals'].mean())
+        # The support count recompute the candidate's relative weight
+        assert entry['count'] == entry['intervals'].shape[0]
+        assert entry['count'] == entry['onset_indices'].shape[0]
+        assert np.allclose(weight, entry['weight'])
+        assert np.allclose(weight, entry['count']/total_count)
+        # Each supporting interval traces back to a pair of input onsets
+        pairs = entry['onset_indices']
+        assert np.all(pairs[:, 1] == pairs[:, 0] + 1)
+        raw_ioi = np.diff(onsets[pairs], axis=1).ravel()
+        # Raw intervals passed the 50ms..2s filtering ...
+        assert np.all(raw_ioi > .05)
+        assert np.all(raw_ioi < 2)
+        # ... and doubling them into the 30..300bpm range recovers the
+        # stored (normalized) supporting intervals
+        normalized = raw_ioi.copy()
+        for n in range(normalized.shape[0]):
+            while normalized[n] < .2:
+                normalized[n] *= 2
+        assert np.allclose(np.sort(entry['intervals']), np.sort(normalized))
+
+
+def test_estimate_tempi_support_empty():
+    # With fewer than two notes there is no valid support; the existing
+    # tempo query conventions still apply
+    pm = pretty_midi.PrettyMIDI()
+    inst = pretty_midi.Instrument(0)
+    pm.instruments.append(inst)
+    inst.notes.append(pretty_midi.Note(pitch=40, velocity=100, start=0.,
+                                       end=.1))
+    tempi, weights, support = pm.estimate_tempi(return_support=True)
+    assert tempi.size == 0
+    assert weights.size == 0
+    assert support == []
+    with pytest.raises(ValueError):
+        pm.estimate_tempo()
 
 
 def test_get_onsets():
