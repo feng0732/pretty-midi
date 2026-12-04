@@ -244,7 +244,8 @@ class Instrument(object):
             return max(events)
 
     def get_pitch_class_histogram(self, use_duration=False, use_velocity=False,
-                                  normalize=False):
+                                  normalize=False, start_time=None,
+                                  end_time=None):
         """Computes the frequency of pitch classes of this instrument,
         optionally weighted by their durations or velocities.
 
@@ -257,32 +258,79 @@ class Instrument(object):
         normalize : bool
             Normalizes the histogram such that the sum of bin values is 1.
             If the total weight is zero, returns an all-zero histogram.
+        start_time : float or None
+            Start of the time interval to consider, in seconds, interpreted
+            as the closed lower bound of a half-open interval. Notes (and the
+            parts of notes) starting before this time are clipped to it.
+            ``None`` means the interval has no lower bound.
+        end_time : float or None
+            End of the time interval to consider, in seconds, interpreted as
+            the open upper bound of a half-open interval; notes ending at or
+            after this time are clipped to it, and notes that only touch the
+            boundary (their clipped duration is zero) contribute nothing.
+            ``None`` means the interval has no upper bound.
 
         Returns
         -------
         histogram : np.ndarray, shape=(12,)
             Histogram of pitch classes given current instrument, optionally
-            weighted by their durations or velocities.
+            weighted by their durations or velocities. When ``start_time`` or
+            ``end_time`` is supplied, only the portions of notes sounding
+            inside the half-open ``[start_time, end_time)`` interval count,
+            and duration weighting uses the clipped (effective) duration. The
+            instrument's notes are never modified.
         """
 
         # Return all zeros if track is drum
         if self.is_drum:
             return np.zeros(12)
 
-        weights = np.ones(len(self.notes))
+        # Without a time interval, keep the original whole-track behavior
+        if start_time is None and end_time is None:
+            weights = np.ones(len(self.notes))
 
-        # Assumes that duration and velocity have equal weight
-        if use_duration:
-            weights *= [note.end - note.start for note in self.notes]
-        if use_velocity:
-            weights *= [note.velocity for note in self.notes]
+            # Assumes that duration and velocity have equal weight
+            if use_duration:
+                weights *= [note.end - note.start for note in self.notes]
+            if use_velocity:
+                weights *= [note.velocity for note in self.notes]
 
-        histogram, _ = np.histogram([n.pitch % 12 for n in self.notes],
-                                    bins=np.arange(13),
-                                    weights=weights)
+            histogram, _ = np.histogram(
+                [n.pitch % 12 for n in self.notes],
+                bins=np.arange(13),
+                weights=weights)
+        else:
+            # Clip each note to the half-open [start_time, end_time)
+            # interval and keep only the parts that actually sound in it.
+            pitches = []
+            weights = []
+            for note in self.notes:
+                note_start = note.start
+                note_end = note.end
+                if start_time is not None and note_start < start_time:
+                    note_start = start_time
+                if end_time is not None and note_end > end_time:
+                    note_end = end_time
+                # Zero or negative clipped duration means no sounding part
+                # lies within [start_time, end_time)
+                if note_start >= note_end:
+                    continue
+                pitches.append(note.pitch % 12)
+                # Every effective note contributes a base weight of one
+                weight = 1.
+                # Assumes that duration and velocity have equal weight
+                if use_duration:
+                    weight *= note_end - note_start
+                if use_velocity:
+                    weight *= note.velocity
+                weights.append(weight)
+
+            histogram, _ = np.histogram(pitches, bins=np.arange(13),
+                                        weights=weights)
 
         if normalize:
-            histogram /= (histogram.sum() + (histogram.sum() == 0))
+            histogram = histogram / (histogram.sum() +
+                                     (histogram.sum() == 0))
 
         return histogram
 

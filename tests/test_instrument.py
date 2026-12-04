@@ -297,3 +297,131 @@ def test_transition_matrix_matches_legacy(seed, time_thresh, offset):
         actual = instrument.get_pitch_class_transition_matrix(
             normalize, time_thresh)
         np.testing.assert_array_equal(actual, expected)
+
+
+def _interval_instrument():
+    # Two instruments-independent note set with classes 0 and 7:
+    # pitch 60 (class 0): [0, 4), velocity 10
+    # pitch 79 (class 7): [2, 6), velocity 20
+    # pitch 72 (class 0): [8, 9), velocity 30
+    instrument = pretty_midi.Instrument(0)
+    instrument.notes = [
+        pretty_midi.Note(10, 60, 0., 4.),
+        pretty_midi.Note(20, 79, 2., 6.),
+        pretty_midi.Note(30, 72, 8., 9.),
+    ]
+    return instrument
+
+
+def test_histogram_interval_is_half_open():
+    instrument = _interval_instrument()
+    # [2, 8): first two notes clipped, third fully excluded
+    histogram = instrument.get_pitch_class_histogram(
+        start_time=2., end_time=8.)
+    expected = np.zeros(12)
+    expected[0] = 1.   # clipped portion of the [0, 4) note still counts once
+    expected[7] = 1.   # the [2, 6) note lies inside the interval
+    np.testing.assert_array_equal(histogram, expected)
+
+
+def test_histogram_interval_open_upper_bound_excludes_touching_note():
+    instrument = _interval_instrument()
+    # A note ending exactly at end_time only touches the boundary
+    histogram = instrument.get_pitch_class_histogram(
+        start_time=4., end_time=6.)
+    expected = np.zeros(12)
+    expected[7] = 1.   # [2, 6) clipped to [4, 6)
+    np.testing.assert_array_equal(histogram, expected)
+    # A note starting exactly at start_time is included (closed lower bound)
+    histogram = instrument.get_pitch_class_histogram(
+        start_time=2., end_time=4.)
+    expected = np.zeros(12)
+    expected[0] = 1.
+    expected[7] = 1.
+    np.testing.assert_array_equal(histogram, expected)
+
+
+def test_histogram_interval_clips_duration_weight():
+    instrument = _interval_instrument()
+    # [2, 8): class 0 note contributes duration 4 - 2 = 2,
+    # class 7 note contributes duration 6 - 2 = 4
+    histogram = instrument.get_pitch_class_histogram(
+        use_duration=True, start_time=2., end_time=8.)
+    expected = np.zeros(12)
+    expected[0] = 2.
+    expected[7] = 4.
+    np.testing.assert_allclose(histogram, expected)
+
+
+def test_histogram_interval_clips_duration_and_velocity_weight():
+    instrument = _interval_instrument()
+    # [2, 8): class 0: 2 * 10 = 20, class 7: 4 * 20 = 80
+    histogram = instrument.get_pitch_class_histogram(
+        use_duration=True, use_velocity=True,
+        start_time=2., end_time=8.)
+    expected = np.zeros(12)
+    expected[0] = 20.
+    expected[7] = 80.
+    np.testing.assert_allclose(histogram, expected)
+    # Normalization uses the same clipped weights: denominator 100
+    normalized = instrument.get_pitch_class_histogram(
+        use_duration=True, use_velocity=True, normalize=True,
+        start_time=2., end_time=8.)
+    np.testing.assert_allclose(normalized, expected / 100.)
+    assert normalized.sum() == pytest.approx(1.)
+
+
+def test_histogram_interval_one_sided_bounds():
+    instrument = _interval_instrument()
+    # No lower bound: everything before end_time
+    histogram = instrument.get_pitch_class_histogram(end_time=4.)
+    expected = np.zeros(12)
+    expected[0] = 1.
+    expected[7] = 1.
+    np.testing.assert_array_equal(histogram, expected)
+    # No upper bound: everything at or after start_time
+    histogram = instrument.get_pitch_class_histogram(start_time=6.)
+    expected = np.zeros(12)
+    expected[0] = 1.   # only the [8, 9) note
+    np.testing.assert_array_equal(histogram, expected)
+
+
+def test_histogram_interval_without_effective_notes_is_zero():
+    instrument = _interval_instrument()
+    # Empty interval: no note has a sounding portion inside
+    histogram = instrument.get_pitch_class_histogram(
+        use_duration=True, use_velocity=True, normalize=True,
+        start_time=6., end_time=8.)
+    np.testing.assert_array_equal(histogram, np.zeros(12))
+
+
+def test_histogram_interval_does_not_mutate_notes():
+    instrument = _interval_instrument()
+    original = [(n.start, n.end, n.pitch, n.velocity)
+                for n in instrument.notes]
+    instrument.get_pitch_class_histogram(
+        use_duration=True, start_time=2., end_time=8.)
+    current = [(n.start, n.end, n.pitch, n.velocity)
+               for n in instrument.notes]
+    assert current == original
+
+
+def test_histogram_interval_drum_track_stays_zero():
+    drum = pretty_midi.Instrument(0, is_drum=True)
+    drum.notes = [pretty_midi.Note(10, 60, 0., 4.)]
+    np.testing.assert_array_equal(
+        drum.get_pitch_class_histogram(start_time=1., end_time=3.),
+        np.zeros(12))
+
+
+def test_histogram_without_interval_matches_legacy_behavior():
+    instrument = _interval_instrument()
+    # Explicit None bounds must reproduce the whole-track result
+    whole = instrument.get_pitch_class_histogram()
+    bounded = instrument.get_pitch_class_histogram(
+        start_time=None, end_time=None)
+    np.testing.assert_array_equal(whole, bounded)
+    expected = np.zeros(12)
+    expected[0] = 2.
+    expected[7] = 1.
+    np.testing.assert_array_equal(whole, expected)

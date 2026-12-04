@@ -856,29 +856,152 @@ class PrettyMIDI(object):
         pitches = np.array([note_number_to_hz(n.pitch) for n in notes])
         return intervals, pitches
 
+    def _select_instruments(self, instruments):
+        """Resolve an instrument selector into distinct Instrument objects,
+        preserving the order in which they appear in ``self.instruments``.
+
+        Parameters
+        ----------
+        instruments : Instrument, int, or iterable of those
+            An instrument index, an ``Instrument`` object belonging to this
+            ``PrettyMIDI`` instance, or an iterable of either.
+
+        Returns
+        -------
+        selected : list of Instrument
+            The selected instruments, in the order they are stored.
+        """
+        if isinstance(instruments, Instrument):
+            selectors = [instruments]
+        elif isinstance(instruments, (int, np.integer)):
+            selectors = [instruments]
+        else:
+            selectors = list(instruments)
+
+        selected = []
+        for selector in selectors:
+            if isinstance(selector, Instrument):
+                if selector not in self.instruments:
+                    raise ValueError(
+                        "Instrument object is not part of this PrettyMIDI "
+                        "instance.")
+                instrument = selector
+            elif isinstance(selector, (int, np.integer)):
+                if selector < 0 or selector >= len(self.instruments):
+                    raise IndexError(
+                        "Instrument index {} out of range for {} "
+                        "instruments.".format(selector,
+                                              len(self.instruments)))
+                instrument = self.instruments[selector]
+            else:
+                raise TypeError(
+                    "Instruments must be selected by index or by Instrument "
+                    "object, got {}.".format(type(selector)))
+            if instrument not in selected:
+                selected.append(instrument)
+        return selected
+
     def get_pitch_class_histogram(self, use_duration=False,
-                                  use_velocity=False, normalize=True):
+                                  use_velocity=False, normalize=True,
+                                  instruments=None, start_time=None,
+                                  end_time=None, return_contributions=False):
         """Computes the histogram of pitch classes.
 
         Parameters
         ----------
         use_duration : bool
-            Weight frequency by note duration.
+            Weight frequency by note duration. Within a time interval this is
+            the clipped duration of the note portion sounding in the
+            interval.
         use_velocity : bool
             Weight frequency by note velocity.
         normalize : bool
             Normalizes the histogram such that the sum of bin values is 1.
+            If the total weight is zero, the histogram is all zeros.
+        instruments : Instrument, int, iterable, or None
+            Restricts the statistic to the given instruments. Each selector
+            is either an index into ``self.instruments`` or an
+            ``Instrument`` object belonging to this instance. ``None`` (the
+            default) uses every instrument.
+        start_time : float or None
+            Start of the time interval to consider, in seconds, interpreted
+            as the closed lower bound of a half-open interval. ``None`` means
+            the interval has no lower bound.
+        end_time : float or None
+            End of the time interval to consider, in seconds, interpreted as
+            the open upper bound of a half-open interval; notes that only
+            touch the boundary contribute nothing. ``None`` means the
+            interval has no upper bound.
+        return_contributions : bool
+            When ``True``, instead of the histogram array return a dictionary
+            with the raw (unnormalized) contribution of every selected
+            instrument, the raw aggregate histogram, the normalization
+            denominator (the total weight within the same interval), and the
+            final histogram. Defaults to ``False``.
 
         Returns
         -------
-        histogram : np.ndarray, shape=(12,)
-            Histogram of pitch classes given all tracks, optionally weighted
-            by their durations or velocities.
+        histogram : np.ndarray, shape=(12,) or dict
+            Histogram of pitch classes given the selected tracks and time
+            interval, optionally weighted by their durations or velocities.
+            When ``return_contributions`` is ``True`` a dictionary is
+            returned with the keys:
+
+            ``'histogram'``
+                np.ndarray, shape=(12,). The final histogram, normalized
+                according to ``normalize``.
+            ``'raw_histogram'``
+                np.ndarray, shape=(12,). The unnormalized aggregate; equals
+                the sum of the per-instrument contributions.
+            ``'contributions'``
+                np.ndarray, shape=(n_instruments, 12). Each row holds the
+                raw, unnormalized histogram of one selected instrument,
+                computed only over the note portions sounding inside
+                ``[start_time, end_time)``. The rows sum to
+                ``raw_histogram``, so the overall distribution can be
+                reconstructed from the individual voice contributions.
+            ``'denominator'``
+                float. Sum of every weight inside the same interval, i.e.
+                ``raw_histogram.sum()``; this is the divisor used for
+                normalization.
+            ``'instruments'``
+                list of Instrument. The instruments the rows correspond to,
+                in the order of ``contributions``.
+
+            Notes are never modified; notes sounding outside the interval
+            simply contribute nothing, and notes crossing a boundary are
+            clipped to it.
         """
-        # Sum up all histograms from all instruments defaulting to np.zeros(12)
-        histogram = sum([
-            i.get_pitch_class_histogram(use_duration, use_velocity)
-            for i in self.instruments], np.zeros(12))
+        if instruments is None:
+            selected_instruments = list(self.instruments)
+        else:
+            selected_instruments = self._select_instruments(instruments)
+
+        # Raw, unnormalized histogram of each selected instrument
+        contributions = np.array([
+            i.get_pitch_class_histogram(
+                use_duration, use_velocity, normalize=False,
+                start_time=start_time, end_time=end_time)
+            for i in selected_instruments]).reshape(-1, 12)
+
+        # Sum up all histograms from the selected instruments defaulting to
+        # np.zeros(12) when no instrument is selected
+        histogram = sum(contributions, np.zeros(12))
+
+        if return_contributions:
+            # Keep an explicit raw copy so normalization can never mutate it
+            raw_histogram = histogram.copy()
+            denominator = float(raw_histogram.sum())
+            if normalize:
+                histogram = raw_histogram / (denominator +
+                                             (denominator == 0))
+            return {
+                'histogram': histogram,
+                'raw_histogram': raw_histogram,
+                'contributions': contributions,
+                'denominator': denominator,
+                'instruments': selected_instruments,
+            }
 
         # Normalize accordingly
         if normalize:

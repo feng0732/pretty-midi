@@ -1,3 +1,4 @@
+import pytest
 import pretty_midi
 import numpy as np
 import mido
@@ -599,3 +600,150 @@ def test_get_intervals_and_pitches():
 
     assert np.allclose(intervals, expected_intervals)
     assert np.allclose(pitches, expected_pitches)
+
+
+def _multitrack_midi():
+    # Instrument 0: pitch 60 (class 0) [0, 4) vel 10;
+    #               pitch 79 (class 7) [2, 6) vel 20
+    # Instrument 1: pitch 72 (class 0) [8, 9) vel 30
+    # Drum instrument: ignored by pitch class statistics
+    midi = pretty_midi.PrettyMIDI()
+    first = pretty_midi.Instrument(0, name='first')
+    first.notes = [pretty_midi.Note(10, 60, 0., 4.),
+                   pretty_midi.Note(20, 79, 2., 6.)]
+    second = pretty_midi.Instrument(1, name='second')
+    second.notes = [pretty_midi.Note(30, 72, 8., 9.)]
+    drum = pretty_midi.Instrument(0, is_drum=True, name='drums')
+    drum.notes = [pretty_midi.Note(50, 36, 0., 1.)]
+    midi.instruments = [first, second, drum]
+    return midi, first, second, drum
+
+
+def test_histogram_default_return_form_is_unchanged():
+    midi, first, second, drum = _multitrack_midi()
+    histogram = midi.get_pitch_class_histogram()
+    assert isinstance(histogram, np.ndarray)
+    assert histogram.shape == (12,)
+    # Two class-0 notes, one class-7 note -> normalized
+    expected = np.zeros(12)
+    expected[[0, 7]] = [2. / 3., 1. / 3.]
+    np.testing.assert_allclose(histogram, expected)
+    # New keyword defaults preserve the unnormalized meaning too
+    raw = midi.get_pitch_class_histogram(normalize=False)
+    expected_raw = np.zeros(12)
+    expected_raw[[0, 7]] = [2., 1.]
+    np.testing.assert_array_equal(raw, expected_raw)
+
+
+def test_histogram_contributions_reconstruct_aggregate():
+    midi, first, second, drum = _multitrack_midi()
+    result = midi.get_pitch_class_histogram(
+        start_time=2., end_time=8., return_contributions=True)
+    assert set(result) == {
+        'histogram', 'raw_histogram', 'contributions',
+        'denominator', 'instruments'}
+    # Drum track contributes an all-zero row
+    assert result['instruments'] == [first, second, drum]
+    assert result['contributions'].shape == (3, 12)
+    first_row = np.zeros(12)
+    first_row[[0, 7]] = 1.
+    np.testing.assert_array_equal(result['contributions'][0], first_row)
+    np.testing.assert_array_equal(result['contributions'][1], np.zeros(12))
+    np.testing.assert_array_equal(result['contributions'][2], np.zeros(12))
+    # Contributions sum back to the raw aggregate distribution
+    np.testing.assert_array_equal(
+        result['contributions'].sum(axis=0), result['raw_histogram'])
+    # Denominator is the total weight over the same interval
+    assert result['denominator'] == 2.
+    assert result['denominator'] == result['raw_histogram'].sum()
+    np.testing.assert_allclose(
+        result['histogram'],
+        result['raw_histogram'] / result['denominator'])
+    assert result['histogram'].sum() == pytest.approx(1.)
+
+
+def test_histogram_contributions_weighted_denominator():
+    midi, first, second, drum = _multitrack_midi()
+    result = midi.get_pitch_class_histogram(
+        use_duration=True, use_velocity=True,
+        start_time=2., end_time=8., return_contributions=True)
+    # class 0: clipped duration 2 * vel 10 = 20
+    # class 7: clipped duration 4 * vel 20 = 80
+    expected_raw = np.zeros(12)
+    expected_raw[[0, 7]] = [20., 80.]
+    np.testing.assert_allclose(result['raw_histogram'], expected_raw)
+    assert result['denominator'] == 100.
+    np.testing.assert_allclose(
+        result['histogram'], expected_raw / 100.)
+    # Unnormalized request keeps histogram identical to raw
+    unnormalized = midi.get_pitch_class_histogram(
+        use_duration=True, use_velocity=True,
+        start_time=2., end_time=8., normalize=False,
+        return_contributions=True)
+    np.testing.assert_array_equal(
+        unnormalized['histogram'], unnormalized['raw_histogram'])
+    assert unnormalized['denominator'] == 100.
+
+
+def test_histogram_instrument_selection_by_index_and_object():
+    midi, first, second, drum = _multitrack_midi()
+    by_index = midi.get_pitch_class_histogram(
+        instruments=1, return_contributions=True)
+    by_object = midi.get_pitch_class_histogram(
+        instruments=second, return_contributions=True)
+    assert by_index['instruments'] == [second]
+    assert by_object['instruments'] == [second]
+    np.testing.assert_array_equal(
+        by_index['raw_histogram'], by_object['raw_histogram'])
+    expected = np.zeros(12)
+    expected[0] = 1.
+    np.testing.assert_array_equal(by_index['raw_histogram'], expected)
+    # Selecting several instruments, with a duplicate, preserves order
+    multi = midi.get_pitch_class_histogram(
+        instruments=[0, second, 0], return_contributions=True)
+    assert multi['instruments'] == [first, second]
+    assert multi['contributions'].shape == (2, 12)
+    # Interval combined with selection: second instrument is silent in [0, 8)
+    silent = midi.get_pitch_class_histogram(
+        instruments=[second], start_time=0., end_time=8.,
+        return_contributions=True)
+    np.testing.assert_array_equal(silent['raw_histogram'], np.zeros(12))
+    assert silent['denominator'] == 0.
+    np.testing.assert_array_equal(silent['histogram'], np.zeros(12))
+
+
+def test_histogram_instrument_selection_validation():
+    midi, first, second, drum = _multitrack_midi()
+    with pytest.raises(IndexError):
+        midi.get_pitch_class_histogram(instruments=3)
+    with pytest.raises(TypeError):
+        midi.get_pitch_class_histogram(instruments='first')
+    foreign = pretty_midi.Instrument(2)
+    with pytest.raises(ValueError):
+        midi.get_pitch_class_histogram(instruments=foreign)
+
+
+def test_histogram_contributions_do_not_mutate_performance():
+    midi, first, second, drum = _multitrack_midi()
+    original = [(n.start, n.end, n.pitch, n.velocity)
+                for n in first.notes]
+    midi.get_pitch_class_histogram(
+        use_duration=True, start_time=2., end_time=8.,
+        return_contributions=True)
+    assert [(n.start, n.end, n.pitch, n.velocity)
+            for n in first.notes] == original
+
+
+def test_histogram_empty_selection_and_empty_interval():
+    midi, first, second, drum = _multitrack_midi()
+    result = midi.get_pitch_class_histogram(
+        instruments=[], return_contributions=True)
+    assert result['contributions'].shape == (0, 12)
+    np.testing.assert_array_equal(result['raw_histogram'], np.zeros(12))
+    assert result['denominator'] == 0.
+    np.testing.assert_array_equal(result['histogram'], np.zeros(12))
+    # Array return form on an empty interval also gives zeros, no warning
+    with np.errstate(divide='raise', invalid='raise'):
+        histogram = midi.get_pitch_class_histogram(
+            start_time=10., end_time=12.)
+    np.testing.assert_array_equal(histogram, np.zeros(12))
