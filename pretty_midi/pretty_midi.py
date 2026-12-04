@@ -19,7 +19,11 @@ from heapq import merge
 from .instrument import Instrument
 from .containers import (KeySignature, TimeSignature, Lyric, Note,
                          PitchBend, ControlChange, Text)
-from .utilities import (key_name_to_key_number, qpm_to_bpm, note_number_to_hz)
+from .utilities import (key_name_to_key_number, qpm_to_bpm, note_number_to_hz,
+                        KEY_NUMBER_TO_SMF_KEY_NAME,
+                        SMF_KEY_NAME_TO_ACCIDENTALS_MODE,
+                        key_number_to_mode_accidentals,
+                        key_signature_change_report)
 from .fluidsynth import get_fluidsynth_instance
 
 # The largest we'd ever expect a tick to be
@@ -205,9 +209,28 @@ class PrettyMIDI(object):
 
         for event in midi_data.tracks[0]:
             if event.type == 'key_signature':
+                key_number = key_name_to_key_number(event.key)
+                # Retain the exact SMF spelling of the imported event so the
+                # key-signature cross-reference can report the information
+                # still present in the input separately from the canonical
+                # representation used when writing back.  mido has already
+                # decoded event.key through the standard SMF table; recover
+                # the raw (num_accidentals, mode) pair from it.
+                retained_pair = SMF_KEY_NAME_TO_ACCIDENTALS_MODE.get(event.key)
+                if retained_pair is not None:
+                    num_accidentals, key_mode = retained_pair
+                else:
+                    # Defensive fallback for any key name outside the
+                    # standard table: derive the canonical pair from the
+                    # internal key number instead of losing the event.
+                    key_mode, num_accidentals = \
+                        key_number_to_mode_accidentals(key_number)
                 key_obj = KeySignature(
-                    key_name_to_key_number(event.key),
-                    self.__tick_to_time[event.time])
+                    key_number,
+                    self.__tick_to_time[event.time],
+                    num_accidentals=num_accidentals,
+                    mode=key_mode,
+                    input_key_name=event.key)
                 self.key_signature_changes.append(key_obj)
 
             elif event.type == 'time_signature':
@@ -484,6 +507,38 @@ class PrettyMIDI(object):
             return 0.
         else:
             return max(times)
+
+    def key_signature_reference(self):
+        """Return the key-signature cross-reference record for every
+        key signature change, in chronological order.
+
+        Each returned :class:`pretty_midi.KeySignatureInfo` associates the
+        major/minor mode, signed sharp/flat count, internal ``key_number``
+        and display name with the spelling retained from the imported SMF
+        event (if any) and the canonical SMF representation that
+        :meth:`write` will emit for the event.
+
+        Returns
+        -------
+        reference : list of KeySignatureInfo
+            One cross-reference record per entry in
+            :attr:`key_signature_changes`.
+        """
+        return [ks.info() for ks in self.key_signature_changes]
+
+    def key_signature_changes_report(self):
+        """Compare consecutive key signature changes for tonal changes.
+
+        Enharmonic respellings (same internal key number, e.g. Cb major
+        followed by B major) are reported as ``'enharmonic'`` with
+        ``changed=False`` rather than as key changes.
+
+        Returns
+        -------
+        report : list of KeySignatureChange
+            One comparison per adjacent pair of key signature changes.
+        """
+        return key_signature_change_report(self.key_signature_changes)
 
     def estimate_tempi(self):
         """Return an empirical estimate of tempos and each tempo's probability.
@@ -1480,16 +1535,15 @@ class PrettyMIDI(object):
                 'time_signature', time=self.time_to_tick(ts.time),
                 numerator=ts.numerator, denominator=ts.denominator))
         # Add in each key signature
-        # Mido accepts key changes in a different format than pretty_midi, this
-        # list maps key number to mido key name
-        key_number_to_mido_key_name = [
-            'C', 'Db', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B',
-            'Cm', 'C#m', 'Dm', 'D#m', 'Em', 'Fm', 'F#m', 'Gm', 'G#m', 'Am',
-            'Bbm', 'Bm']
+        # Mido accepts key changes in a different format than pretty_midi,
+        # this list maps key number to mido key name.  The table is shared
+        # with the key-signature cross-reference (utilities.
+        # KEY_NUMBER_TO_SMF_KEY_NAME) so the reported write-back
+        # representation always matches the events actually emitted here.
         for ks in self.key_signature_changes:
             timing_track.append(mido.MetaMessage(
                 'key_signature', time=self.time_to_tick(ks.time),
-                key=key_number_to_mido_key_name[ks.key_number]))
+                key=KEY_NUMBER_TO_SMF_KEY_NAME[ks.key_number]))
         # Add in all lyrics events
         for l in self.lyrics:
             timing_track.append(mido.MetaMessage(

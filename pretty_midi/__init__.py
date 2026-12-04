@@ -109,6 +109,27 @@ Further examples can be found in the source tree's `examples directory
    :members:
    :undoc-members:
 
+``pretty_midi.KeySignatureInfo``
+================================
+
+.. autoclass:: KeySignatureInfo
+   :members:
+   :undoc-members:
+
+``pretty_midi.KeySignatureRepresentation``
+==========================================
+
+.. autoclass:: KeySignatureRepresentation
+   :members:
+   :undoc-members:
+
+``pretty_midi.KeySignatureChange``
+==================================
+
+.. autoclass:: KeySignatureChange
+   :members:
+   :undoc-members:
+
 ``pretty_midi.Lyric``
 =====================
 
@@ -129,6 +150,12 @@ Utility functions
 .. autofunction:: key_name_to_key_number
 .. autofunction:: mode_accidentals_to_key_number
 .. autofunction:: key_number_to_mode_accidentals
+.. autofunction:: key_signature_info
+.. autofunction:: key_signature_catalog
+.. autofunction:: compare_key_signatures
+.. autofunction:: key_signatures_are_enharmonic
+.. autofunction:: key_signature_change_report
+.. autofunction:: accidentals_description
 .. autofunction:: qpm_to_bpm
 .. autofunction:: note_number_to_hz
 .. autofunction:: hz_to_note_number

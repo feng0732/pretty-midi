@@ -3,7 +3,9 @@
 """
 from __future__ import print_function
 
-from .utilities import key_number_to_key_name
+from .utilities import (key_number_to_key_name, KeySignatureInfo,
+                        KEY_NUMBER_TO_SMF_KEY_NAME,
+                        key_number_to_mode_accidentals)
 
 
 class Note(object):
@@ -148,6 +150,18 @@ class KeySignature(object):
         For example, 0 is C Major, 12 is C minor.
     time : float
         Time of event in seconds.
+    num_accidentals : int or None
+        Signed sharp/flat count retained from the source SMF key-signature
+        event (positive for sharps, negative for flats).  ``None`` when the
+        object was constructed directly in code or the retained spelling no
+        longer matches an edited ``key_number``.
+    mode : int
+        Mode of the event: 0 for major, 1 for minor.  For objects loaded
+        from an SMF file this is the raw mode byte; otherwise it is derived
+        from ``key_number``.
+    input_key_name : str or None
+        mido-style key name of the source SMF event (e.g. ``'Cb'`` or
+        ``'G#m'``), when provenance was retained.
 
     Examples
     --------
@@ -156,9 +170,20 @@ class KeySignature(object):
     >>> ks = KeySignature(13, 3.14)
     >>> print(ks)
     C# minor at 3.14 seconds
+
+    Use :meth:`info` for the full cross-reference between mode, accidental
+    count, internal key number, display name and the representation that
+    will be written back to SMF:
+
+    >>> info = ks.info()
+    >>> info.key_number
+    13
+    >>> info.write_key_name
+    'C#m'
     """
 
-    def __init__(self, key_number, time):
+    def __init__(self, key_number, time, num_accidentals=None, mode=None,
+                 input_key_name=None):
         if not all((isinstance(key_number, int),
                     key_number >= 0,
                     key_number < 24)):
@@ -171,6 +196,98 @@ class KeySignature(object):
 
         self.key_number = key_number
         self.time = time
+        # Retain the concrete SMF spelling of the imported event so the
+        # key-signature cross-reference can distinguish input information
+        # from the canonical write-back representation.  These optional
+        # arguments do not change the historical (key_number, time) behavior.
+        self.num_accidentals = num_accidentals
+        self.mode = key_number // 12 if mode is None else mode
+        self.input_key_name = input_key_name
+
+    @property
+    def key_name(self):
+        """Human-readable display name using the legacy pretty_midi naming
+        convention, e.g. ``'C# minor'`` or ``'Gb Major'``."""
+        return key_number_to_key_name(self.key_number)
+
+    @property
+    def sharps_flats(self):
+        """Signed sharp/flat count retained from the source SMF event.
+
+        This is an alias for :attr:`num_accidentals` using the SMF spec's
+        "sharps/flats" terminology; it is ``None`` when no input provenance
+        was retained.
+        """
+        return self.num_accidentals
+
+    @property
+    def mode_name(self):
+        """``'major'`` for key numbers 0..11, ``'minor'`` for 12..23."""
+        return 'major' if self.key_number < 12 else 'minor'
+
+    @property
+    def smf_key_name(self):
+        """The mido-style key name that :meth:`pretty_midi.PrettyMIDI.write`
+        will use for this ``key_number`` (the canonical write-back spelling)."""
+        return KEY_NUMBER_TO_SMF_KEY_NAME[self.key_number]
+
+    @property
+    def write_num_accidentals(self):
+        """Signed accidental count of the canonical SMF representation that
+        :meth:`pretty_midi.PrettyMIDI.write` emits for this key."""
+        _, num_accidentals = key_number_to_mode_accidentals(self.key_number)
+        return num_accidentals
+
+    def info(self):
+        """Return a :class:`~pretty_midi.utilities.KeySignatureInfo`
+        cross-reference record for this event.
+
+        The record associates major/minor mode, the signed sharp/flat
+        count, the internal key number and the display name, and separately
+        reports the spelling retained from the input event (if any) and the
+        canonical SMF representation used on write-back.
+        """
+        return KeySignatureInfo.from_key_signature(self)
+
+    @property
+    def reference(self):
+        """Alias for :meth:`info`: the structured key-signature
+        cross-reference record for this event."""
+        return self.info()
+
+    @property
+    def mapping(self):
+        """Plain-dictionary view of the :meth:`info` cross-reference record,
+        including the event time."""
+        return self.to_dict()
+
+    def describe(self):
+        """Return a one-line explanation of this key event.
+
+        The write-back clause is derived from the same canonical table used
+        by :meth:`pretty_midi.PrettyMIDI.write`, so the explanation matches
+        the exported SMF representation.  The event time is appended.
+        """
+        return '{} at {:.2f} seconds'.format(self.info().describe(), self.time)
+
+    def to_dict(self):
+        """Return the cross-reference record as a dictionary, including the
+        event time."""
+        result = self.info().to_dict()
+        result['time'] = self.time
+        return result
+
+    def is_enharmonic(self, other):
+        """Return True if ``other`` is the same tonal key.
+
+        Comparison uses the internal key number, so enharmonic spellings
+        (e.g. Cb major and B major) are considered equal and will not be
+        reported as key changes.  ``other`` may be another
+        :class:`KeySignature`, a :class:`KeySignatureInfo`, a key number or
+        any value accepted by
+        :func:`pretty_midi.utilities.key_signature_info`.
+        """
+        return self.info().is_enharmonic_with(other)
 
     def __repr__(self):
         return "KeySignature(key_number={}, time={})".format(
